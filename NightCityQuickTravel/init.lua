@@ -300,3 +300,59 @@ registerForEvent("onUpdate", function(deltaTime)
         )
     end
 end)
+
+-- Native CET overlay window.
+-- CET calls onDraw while its overlay is open, so this panel appears alongside
+-- the built-in Console / Bindings / Settings pages without extra dependencies.
+registerForEvent("onDraw", function()
+    if ImGui.Begin("Night City Quick Travel", ImGuiWindowFlags.AlwaysAutoResize) then
+        ImGui.Text("Fast travel to your tracked map waypoint.")
+        ImGui.Separator()
+
+        if job then
+            ImGui.Text("Status: TRAVEL IN PROGRESS")
+            ImGui.Text(string.format(
+                "Destination: %.1f, %.1f, %.1f",
+                job.x, job.y, job.targetZ
+            ))
+
+            if ImGui.Button("Cancel and return to starting point", 260, 32) then
+                local current = job
+                local player = Game.GetPlayer()
+
+                if player then
+                    finishAt(
+                        player,
+                        current.originX, current.originY, current.originZ,
+                        current.yaw,
+                        "Teleport cancelled. Returned to your starting point."
+                    )
+                else
+                    job = nil
+                    notify("Teleport cancelled.")
+                end
+            end
+        else
+            local player = Game.GetPlayer()
+            if player then
+                ImGui.Text("Status: READY")
+            else
+                ImGui.Text("Status: Waiting for player")
+            end
+
+            ImGui.Text("1. Place a marker on the world map.")
+            ImGui.Text("2. Track the marker and return to the game.")
+
+            if ImGui.Button("TELEPORT TO WAYPOINT", 260, 36) then
+                startTeleport()
+            end
+        end
+
+        ImGui.Separator()
+        ImGui.Text("You can also use your assigned CET hotkey.")
+        ImGui.Text("Configure it in the CET Overlay > Bindings tab.")
+    end
+
+    ImGui.End()
+end)
+
