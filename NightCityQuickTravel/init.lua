@@ -643,7 +643,7 @@ registerForEvent("onDraw", function()
     end
 
     if ImGui.Begin("Night City Quick Travel", ImGuiWindowFlags.AlwaysAutoResize) then
-        ImGui.Text("NIGHT CITY QUICK TRAVEL  /  v0.2.0")
+        ImGui.Text("NIGHT CITY QUICK TRAVEL  /  v0.2.1")
         ImGui.Separator()
 
         if job then
