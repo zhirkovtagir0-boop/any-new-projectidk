@@ -1,26 +1,52 @@
 -- Night City Quick Travel
 -- Cyberpunk 2077 / Cyber Engine Tweaks
 --
--- Set and track a waypoint on the world map, close the map, then use the CET hotkey.
--- This first prototype is deliberately on-foot only.
+-- Set and track a waypoint on the world map, then use the CET panel or hotkey.
+-- Options are saved to settings.cfg beside this file.
 
 local MOD_NAME = "NightCityQuickTravel"
+local SETTINGS_FILE = "settings.cfg"
 
 local CONFIG = {
-    holdHeight = 3.0,       -- Keep V above the target while the area streams in.
-    loadDelay = 0.75,       -- Wait before the first collision scan.
-    retryInterval = 0.5,    -- Seconds between scans.
-    settleTime = 0.5,       -- The chosen surface must remain stable for this long.
-    timeout = 8.0,          -- Return to the starting position after this.
-    surfaceSearch = 80.0,   -- Search above and below the map pin's approximate height.
-    surfaceStep = 0.35,     -- Step below each detected floor to find lower floors.
+    holdHeight = 3.0,
+    vehicleHoldExtra = 1.0,
+    loadDelay = 0.75,
+    retryInterval = 0.5,
+    settleTime = 0.5,
+    timeout = 8.0,
+    surfaceSearch = 80.0,
+    surfaceStep = 0.35,
     maxSurfaces = 40,
     landingOffset = 0.12,
-    headroom = 1.8
+    vehicleLift = 0.55,
+    headroom = 1.8,
+    vehicleHeadroom = 3.0,
+    vehicleFootprintX = 1.15,
+    vehicleFootprintY = 2.15,
+    vehicleGroundTolerance = 0.85,
+    confirmationTimeout = 8.0,
+    sceneTierBlockThreshold = 3
 }
 
+local DEFAULT_SETTINGS = {
+    transportVehicle = false,
+    requireConfirmation = true,
+    blockDuringScenes = true,
+    blockDuringAnimations = true
+}
+
+local SETTING_ORDER = {
+    "transportVehicle",
+    "requireConfirmation",
+    "blockDuringScenes",
+    "blockDuringAnimations"
+}
+
+local settings = {}
 local COLLISION_GROUPS = { "Static", "Terrain" }
 local job = nil
+local pendingConfirmation = false
+local confirmationTime = 0
 
 local function log(message)
     print("[" .. MOD_NAME .. "] " .. tostring(message))
@@ -35,6 +61,77 @@ local function notify(message)
             player:SetWarningMessage(tostring(message))
         end)
     end
+end
+
+local function resetSettings()
+    settings = {}
+    for key, value in pairs(DEFAULT_SETTINGS) do
+        settings[key] = value
+    end
+end
+
+local function loadSettings()
+    resetSettings()
+
+    local ok, err = pcall(function()
+        local file = io.open(SETTINGS_FILE, "r")
+        if not file then
+            return
+        end
+
+        for line in file:lines() do
+            local key, value = line:match("^%s*([%w_]+)%s*=%s*(%w+)%s*$")
+            if key and DEFAULT_SETTINGS[key] ~= nil then
+                if value == "true" or value == "1" then
+                    settings[key] = true
+                elseif value == "false" or value == "0" then
+                    settings[key] = false
+                end
+            end
+        end
+
+        file:close()
+    end)
+
+    if not ok then
+        log("Could not load settings: " .. tostring(err))
+    end
+end
+
+local function saveSettings()
+    local ok, result = pcall(function()
+        local file, err = io.open(SETTINGS_FILE, "w")
+        if not file then
+            error(err or "could not open settings file")
+        end
+
+        file:write("# Night City Quick Travel settings. Edited by the CET panel.\n")
+        for _, key in ipairs(SETTING_ORDER) do
+            file:write(key .. "=" .. tostring(settings[key] == true) .. "\n")
+        end
+        file:close()
+    end)
+
+    if not ok then
+        log("Could not save settings: " .. tostring(result))
+        return false
+    end
+
+    return true
+end
+
+local function setSetting(key, value)
+    if DEFAULT_SETTINGS[key] == nil then
+        return
+    end
+
+    settings[key] = value == true
+    if key == "requireConfirmation" and not settings[key] then
+        pendingConfirmation = false
+        confirmationTime = 0
+    end
+
+    saveSettings()
 end
 
 local function getWaypoint()
@@ -63,10 +160,140 @@ local function getWaypoint()
     return nil, "Set and track a waypoint on the map first."
 end
 
-local function teleportTo(player, x, y, z, yaw)
+-- Read the same player-state blackboard used by the game and by the CET GameUI
+-- state observer. SceneTier >= 3 is treated as a restricted scene.
+local function getPlayerState(player)
+    local defs = Game.GetAllBlackboardDefs()
+    local psmDef = defs and defs.PlayerStateMachine
+    if not psmDef then
+        return nil, "Player state definitions are unavailable."
+    end
+
+    local blackboardSystem = Game.GetBlackboardSystem()
+    if not blackboardSystem then
+        return nil, "Player state blackboard is unavailable."
+    end
+
+    local blackboard = blackboardSystem:GetLocalInstanced(player:GetEntityID(), psmDef)
+    if not blackboard then
+        return nil, "Player state blackboard is unavailable."
+    end
+
+    return {
+        sceneTier = blackboard:GetInt(psmDef.SceneTier),
+        loreAnimation = blackboard:GetBool(psmDef.IsInLoreAnimationScene),
+        workspot = blackboard:GetInt(psmDef.IsInWorkspot),
+        takedown = blackboard:GetInt(psmDef.Takedown)
+    }
+end
+
+local function checkSafety(player)
+    if not settings.blockDuringScenes and not settings.blockDuringAnimations then
+        return true
+    end
+
+    local ok, state, reason = pcall(getPlayerState, player)
+    if not ok then
+        return false, "Safety check failed; teleport was blocked."
+    end
+
+    if not state then
+        return false, reason or "Could not verify V's current state; teleport was blocked."
+    end
+
+    if settings.blockDuringScenes
+        and state.sceneTier >= CONFIG.sceneTierBlockThreshold then
+        return false, "Teleport is locked during cutscenes or restricted scenes."
+    end
+
+    if settings.blockDuringAnimations then
+        if state.loreAnimation then
+            return false, "Teleport is locked during a scripted V animation."
+        end
+
+        if state.workspot and state.workspot ~= 0 then
+            return false, "Teleport is locked while V is using a workspot."
+        end
+
+        if state.takedown and state.takedown ~= 0 then
+            return false, "Teleport is locked during a takedown animation."
+        end
+
+        -- WorkspotSystem is an additional check for interaction animations.
+        local workspotOk, workspotActive = pcall(function()
+            local system = Game.GetWorkspotSystem()
+            return system and system:IsActorInWorkspot(player) or false
+        end)
+
+        if workspotOk and workspotActive then
+            return false, "Teleport is locked while V is playing a workspot animation."
+        end
+    end
+
+    return true
+end
+
+local function resolveTeleport()
+    local player = Game.GetPlayer()
+    if not player then
+        return nil, "V is not available right now."
+    end
+
+    if player:IsDead() then
+        return nil, "Teleport is unavailable while V is incapacitated."
+    end
+
+    local safe, safetyReason = checkSafety(player)
+    if not safe then
+        return nil, safetyReason
+    end
+
+    local vehicle = player:GetMountedVehicle()
+    if vehicle and not settings.transportVehicle then
+        return nil, "Exit the vehicle or enable 'Transport vehicle with V' in the mod settings."
+    end
+
+    local object = vehicle or player
+    local pin, pinReason = getWaypoint()
+    if not pin then
+        return nil, pinReason
+    end
+
+    local position = pin:GetWorldPosition()
+    if not position then
+        return nil, "The tracked map marker has no world position."
+    end
+
+    local origin = object:GetWorldPosition()
+    local yaw = player:GetWorldYaw()
+
+    if vehicle then
+        local yawOk, vehicleYaw = pcall(function()
+            return vehicle:GetWorldYaw()
+        end)
+        if yawOk and vehicleYaw then
+            yaw = vehicleYaw
+        end
+    end
+
+    return {
+        player = player,
+        object = object,
+        isVehicle = vehicle ~= nil,
+        x = position.x,
+        y = position.y,
+        targetZ = position.z,
+        originX = origin.x,
+        originY = origin.y,
+        originZ = origin.z,
+        yaw = yaw
+    }
+end
+
+local function teleportTo(object, x, y, z, yaw)
     local ok, err = pcall(function()
         Game.GetTeleportationFacility():Teleport(
-            player,
+            object,
             Vector4.new(x, y, z, 1.0),
             EulerAngles.new(0, 0, yaw or 0)
         )
@@ -108,12 +335,14 @@ local function castDown(x, y, fromZ, toZ)
     return bestZ
 end
 
-local function hasHeadroom(x, y, floorZ)
+local function hasHeadroom(x, y, floorZ, isVehicle)
+    local clearance = isVehicle and CONFIG.vehicleHeadroom or CONFIG.headroom
+
     for _, group in ipairs(COLLISION_GROUPS) do
         local obstruction = castVerticalRay(
             x, y,
             floorZ + 0.15,
-            floorZ + CONFIG.headroom,
+            floorZ + clearance,
             group
         )
 
@@ -125,9 +354,33 @@ local function hasHeadroom(x, y, floorZ)
     return true
 end
 
+local function hasVehicleClearance(x, y, floorZ)
+    local offsets = {
+        { 0, 0 },
+        { CONFIG.vehicleFootprintX, 0 },
+        { -CONFIG.vehicleFootprintX, 0 },
+        { 0, CONFIG.vehicleFootprintY },
+        { 0, -CONFIG.vehicleFootprintY }
+    }
+
+    for _, offset in ipairs(offsets) do
+        local px = x + offset[1]
+        local py = y + offset[2]
+        local nearbyFloor = castDown(px, py, floorZ + 1.5, floorZ - 1.5)
+
+        if not nearbyFloor
+            or math.abs(nearbyFloor - floorZ) > CONFIG.vehicleGroundTolerance
+            or not hasHeadroom(px, py, nearbyFloor, true) then
+            return false
+        end
+    end
+
+    return true
+end
+
 -- A map pin can sit at map height rather than at the actual floor. Scan the
 -- surfaces around it and choose the walkable one closest to the pin's height.
-local function findLandingFloor(x, y, targetZ)
+local function findLandingFloor(x, y, targetZ, isVehicle)
     local surfaces = {}
     local fromZ = targetZ + CONFIG.surfaceSearch
     local bottomZ = targetZ - CONFIG.surfaceSearch
@@ -147,12 +400,16 @@ local function findLandingFloor(x, y, targetZ)
 
     for index, surfaceZ in ipairs(surfaces) do
         local hasRoomAbove = index == 1
-            or (surfaces[index - 1] - surfaceZ) >= CONFIG.headroom
+            or (surfaces[index - 1] - surfaceZ) >= (isVehicle and CONFIG.vehicleHeadroom or CONFIG.headroom)
 
         local difference = math.abs(surfaceZ - targetZ)
-        if hasRoomAbove
-            and difference < bestDifference
-            and hasHeadroom(x, y, surfaceZ) then
+        local isClear = hasRoomAbove and hasHeadroom(x, y, surfaceZ, isVehicle)
+
+        if isClear and isVehicle then
+            isClear = hasVehicleClearance(x, y, surfaceZ)
+        end
+
+        if isClear and difference < bestDifference then
             bestZ = surfaceZ
             bestDifference = difference
         end
@@ -161,89 +418,137 @@ local function findLandingFloor(x, y, targetZ)
     return bestZ
 end
 
-local function finishAt(player, x, y, z, yaw, message)
+local function finishAt(object, x, y, z, yaw, message)
     job = nil
 
-    if teleportTo(player, x, y, z, yaw) then
+    if teleportTo(object, x, y, z, yaw) then
         notify(message)
     else
         notify("Could not complete the teleport. Check the CET log.")
     end
 end
 
-local function startTeleport()
-    if job then
-        notify("A teleport is already in progress.")
-        return
-    end
+local function beginTeleport(context)
+    pendingConfirmation = false
+    confirmationTime = 0
 
-    local player = Game.GetPlayer()
-    if not player then
-        notify("V is not available right now.")
-        return
-    end
-
-    if player:GetMountedVehicle() then
-        notify("Exit the vehicle before using waypoint travel.")
-        return
-    end
-
-    local ok, pin, reason = pcall(getWaypoint)
-    if not ok then
-        notify("Could not read the map waypoint: " .. tostring(pin))
-        return
-    end
-
-    if not pin then
-        notify(reason or "No map waypoint is being tracked.")
-        return
-    end
-
-    local position = pin:GetWorldPosition()
-    if not position then
-        notify("The tracked map marker has no world position.")
-        return
-    end
-
-    local origin = player:GetWorldPosition()
-    local yaw = player:GetWorldYaw()
+    local extraHeight = context.isVehicle and CONFIG.vehicleLift or 0
+    local holdExtra = context.isVehicle and CONFIG.vehicleHoldExtra or 0
 
     job = {
-        x = position.x,
-        y = position.y,
-        targetZ = position.z,
-        holdZ = position.z + CONFIG.holdHeight,
-        originX = origin.x,
-        originY = origin.y,
-        originZ = origin.z,
-        yaw = yaw,
+        object = context.object,
+        isVehicle = context.isVehicle,
+        x = context.x,
+        y = context.y,
+        targetZ = context.targetZ,
+        holdZ = context.targetZ + CONFIG.holdHeight + holdExtra,
+        originX = context.originX,
+        originY = context.originY,
+        originZ = context.originZ,
+        yaw = context.yaw,
+        landingOffset = CONFIG.landingOffset + extraHeight,
         elapsed = 0,
         retryAfter = CONFIG.loadDelay,
         stableFor = 0,
         lastFloorZ = nil
     }
 
-    if not teleportTo(player, job.x, job.y, job.holdZ, yaw) then
+    if not teleportTo(job.object, job.x, job.y, job.holdZ, job.yaw) then
         job = nil
         notify("Could not start the teleport. Check the CET log.")
         return
     end
 
-    notify("Travelling to your map waypoint...")
+    if context.isVehicle then
+        notify("Travelling to waypoint with your vehicle...")
+    else
+        notify("Travelling to your map waypoint...")
+    end
+end
+
+local function startTeleport()
+    local ok, context, reason = pcall(resolveTeleport)
+    if not ok then
+        notify("Could not prepare teleport: " .. tostring(context))
+        return
+    end
+
+    if not context then
+        notify(reason or "Teleport could not be prepared.")
+        return
+    end
+
+    beginTeleport(context)
+end
+
+local function requestTeleport(source)
+    if job then
+        notify("A teleport is already in progress.")
+        return
+    end
+
+    -- Pressing the hotkey a second time confirms the pending request.
+    if pendingConfirmation and source == "hotkey" then
+        startTeleport()
+        return
+    end
+
+    local ok, context, reason = pcall(resolveTeleport)
+    if not ok then
+        notify("Could not prepare teleport: " .. tostring(context))
+        return
+    end
+
+    if not context then
+        notify(reason or "Teleport could not be prepared.")
+        return
+    end
+
+    if settings.requireConfirmation then
+        pendingConfirmation = true
+        confirmationTime = CONFIG.confirmationTimeout
+        notify("Teleport ready. Confirm it in the CET panel or press the hotkey again.")
+        return
+    end
+
+    beginTeleport(context)
+end
+
+local function drawSetting(label, key)
+    local value, changed = ImGui.Checkbox(label, settings[key])
+    if changed then
+        setSetting(key, value)
+    end
 end
 
 registerHotkey(
     "NightCityQuickTravel_TeleportWaypoint",
     "NightCityQuickTravel — Teleport to map waypoint",
-    startTeleport
+    function()
+        requestTeleport("hotkey")
+    end
 )
 
 registerForEvent("onInit", function()
     job = nil
-    log("Loaded. Assign the teleport key in CET → Bindings.")
+    pendingConfirmation = false
+    confirmationTime = 0
+    loadSettings()
+    log("Loaded. Configure travel options in the CET panel.")
 end)
 
 registerForEvent("onUpdate", function(deltaTime)
+    local dt = tonumber(deltaTime) or 0
+
+    if pendingConfirmation then
+        confirmationTime = confirmationTime - dt
+        if confirmationTime <= 0 then
+            pendingConfirmation = false
+            confirmationTime = 0
+            log("Pending teleport confirmation expired.")
+        end
+    end
+
     if not job then
         return
     end
@@ -254,14 +559,31 @@ registerForEvent("onUpdate", function(deltaTime)
         return
     end
 
-    local dt = tonumber(deltaTime) or 0
+    -- If a restricted scene or animation begins during the streaming phase,
+    -- abort and return the moved object to its original position.
+    local safe, safetyReason = checkSafety(player)
+    if not safe then
+        local current = job
+        finishAt(
+            current.object,
+            current.originX, current.originY, current.originZ,
+            current.yaw,
+            "Travel interrupted: " .. tostring(safetyReason) .. " Returned to the starting point."
+        )
+        return
+    end
+
     job.elapsed = job.elapsed + dt
     job.retryAfter = job.retryAfter - dt
 
     if job.elapsed < CONFIG.timeout and job.retryAfter <= 0 then
         job.retryAfter = CONFIG.retryInterval
 
-        local ok, floorZ = pcall(findLandingFloor, job.x, job.y, job.targetZ)
+        local ok, floorZ = pcall(
+            findLandingFloor,
+            job.x, job.y, job.targetZ, job.isVehicle
+        )
+
         if ok and floorZ then
             if job.lastFloorZ and math.abs(floorZ - job.lastFloorZ) < 0.1 then
                 job.stableFor = job.stableFor + CONFIG.retryInterval
@@ -272,12 +594,13 @@ registerForEvent("onUpdate", function(deltaTime)
             job.lastFloorZ = floorZ
 
             if job.stableFor >= CONFIG.settleTime then
+                local current = job
                 finishAt(
-                    player,
-                    job.x, job.y,
-                    floorZ + CONFIG.landingOffset,
-                    job.yaw,
-                    "Arrived at the waypoint."
+                    current.object,
+                    current.x, current.y,
+                    floorZ + current.landingOffset,
+                    current.yaw,
+                    current.isVehicle and "Arrived with your vehicle." or "Arrived at the waypoint."
                 )
                 return
             end
@@ -286,14 +609,15 @@ registerForEvent("onUpdate", function(deltaTime)
             job.stableFor = 0
         end
 
-        -- Reassert the hold position so V does not fall while the floor streams in.
-        teleportTo(player, job.x, job.y, job.holdZ, job.yaw)
+        -- Reassert the hold position so the player or vehicle does not fall
+        -- while the destination is still streaming in.
+        teleportTo(job.object, job.x, job.y, job.holdZ, job.yaw)
     end
 
     if job and job.elapsed >= CONFIG.timeout then
         local current = job
         finishAt(
-            player,
+            current.object,
             current.originX, current.originY, current.originZ,
             current.yaw,
             "The destination did not load safely. Returned to your starting point."
@@ -301,12 +625,9 @@ registerForEvent("onUpdate", function(deltaTime)
     end
 end)
 
--- Native CET overlay window.
--- CET calls onDraw while its overlay is open, so this panel appears alongside
--- the built-in Console / Bindings / Settings pages without extra dependencies.
 registerForEvent("onDraw", function()
     if ImGui.Begin("Night City Quick Travel", ImGuiWindowFlags.AlwaysAutoResize) then
-        ImGui.Text("Fast travel to your tracked map waypoint.")
+        ImGui.Text("FAST TRAVEL  /  NIGHT CITY")
         ImGui.Separator()
 
         if job then
@@ -315,22 +636,34 @@ registerForEvent("onDraw", function()
                 "Destination: %.1f, %.1f, %.1f",
                 job.x, job.y, job.targetZ
             ))
+            if job.isVehicle then
+                ImGui.Text("Mode: Vehicle transport")
+            else
+                ImGui.Text("Mode: On foot")
+            end
 
-            if ImGui.Button("Cancel and return to starting point", 260, 32) then
+            if ImGui.Button("CANCEL AND RETURN", 260, 32) then
                 local current = job
-                local player = Game.GetPlayer()
+                finishAt(
+                    current.object,
+                    current.originX, current.originY, current.originZ,
+                    current.yaw,
+                    "Travel cancelled. Returned to the starting point."
+                )
+            end
+        elseif pendingConfirmation then
+            ImGui.Text("Status: CONFIRMATION REQUIRED")
+            ImGui.Text(string.format("Request expires in %.1f seconds.", confirmationTime))
+            ImGui.Text("Press the hotkey again or confirm below.")
 
-                if player then
-                    finishAt(
-                        player,
-                        current.originX, current.originY, current.originZ,
-                        current.yaw,
-                        "Teleport cancelled. Returned to your starting point."
-                    )
-                else
-                    job = nil
-                    notify("Teleport cancelled.")
-                end
+            if ImGui.Button("CONFIRM TELEPORT", 260, 36) then
+                startTeleport()
+            end
+
+            if ImGui.Button("CANCEL REQUEST", 260, 28) then
+                pendingConfirmation = false
+                confirmationTime = 0
+                notify("Teleport request cancelled.")
             end
         else
             local player = Game.GetPlayer()
@@ -340,19 +673,26 @@ registerForEvent("onDraw", function()
                 ImGui.Text("Status: Waiting for player")
             end
 
-            ImGui.Text("1. Place a marker on the world map.")
-            ImGui.Text("2. Track the marker and return to the game.")
-
-            if ImGui.Button("TELEPORT TO WAYPOINT", 260, 36) then
-                startTeleport()
+            ImGui.Text("Set and track a marker on the world map.")
+            if ImGui.Button("REQUEST TELEPORT", 260, 36) then
+                requestTeleport("panel")
             end
         end
 
         ImGui.Separator()
-        ImGui.Text("You can also use your assigned CET hotkey.")
-        ImGui.Text("Configure it in the CET Overlay > Bindings tab.")
+        ImGui.Text("TRAVEL OPTIONS")
+        drawSetting("Transport mounted vehicle with V", "transportVehicle")
+        drawSetting("Require confirmation before teleport", "requireConfirmation")
+        drawSetting("Block during cutscenes / restricted scenes", "blockDuringScenes")
+        drawSetting("Block during V animations / workspots", "blockDuringAnimations")
+
+        ImGui.Separator()
+        ImGui.Text("Settings are saved automatically.")
+        ImGui.Text("Hotkey: CET Overlay > Bindings.")
+        if settings.transportVehicle then
+            ImGui.Text("Vehicle mode is experimental; use open, level landing areas.")
+        end
     end
 
     ImGui.End()
 end)
-
