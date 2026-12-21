@@ -47,6 +47,7 @@ local COLLISION_GROUPS = { "Static", "Terrain" }
 local job = nil
 local pendingConfirmation = false
 local confirmationTime = 0
+local overlayOpen = false
 
 local function log(message)
     print("[" .. MOD_NAME .. "] " .. tostring(message))
@@ -529,7 +530,16 @@ registerHotkey(
     end
 )
 
+registerForEvent("onOverlayOpen", function()
+    overlayOpen = true
+end)
+
+registerForEvent("onOverlayClose", function()
+    overlayOpen = false
+end)
+
 registerForEvent("onInit", function()
+    overlayOpen = false
     job = nil
     pendingConfirmation = false
     confirmationTime = 0
@@ -626,6 +636,12 @@ registerForEvent("onUpdate", function(deltaTime)
 end)
 
 registerForEvent("onDraw", function()
+    -- CET calls onDraw continuously, including while its overlay is hidden.
+    -- Do not submit the ImGui window unless the CET overlay is currently visible.
+    if not overlayOpen then
+        return
+    end
+
     if ImGui.Begin("Night City Quick Travel", ImGuiWindowFlags.AlwaysAutoResize) then
         ImGui.Text("NIGHT CITY QUICK TRAVEL  /  v0.2.0")
         ImGui.Separator()
