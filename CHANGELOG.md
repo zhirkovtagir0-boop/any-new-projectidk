@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — Overlay visibility fix
+
+- Track CET overlay open / close events and render the mod panel only while the CET overlay is visible.
+- Prevent the ImGui panel from remaining on screen after closing the CET overlay.
+
 ## 0.2.0 — Configurable travel and safety
 
 - Added persistent CET panel settings.
