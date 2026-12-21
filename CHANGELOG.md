@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.0 — Persistent custom waypoint manager
+
+- Added local waypoint storage in `waypoints.json`, using CET's bundled JSON library.
+- Added saving V's current position or the currently tracked map marker.
+- Added per-waypoint teleport, rename, and delete actions in the CET panel.
+- Saved world coordinates and facing direction for each waypoint.
+- Added storage validation and a 100-waypoint limit.
+- Kept custom waypoint storage independent of individual game saves.
+- No new external mod dependencies.
+
+Note: saved waypoints are currently managed in the CET panel. Native world-map pin integration is planned for a later release.
+
 ## 0.2.1 — Overlay visibility fix
 
 - Track CET overlay open / close events and render the mod panel only while the CET overlay is visible.
