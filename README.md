@@ -34,7 +34,7 @@ Settings are saved automatically to `settings.cfg` beside the mod's `init.lua`. 
 
 The mod draws a native ImGui window inside the CET overlay. It includes a teleport request button, live travel status, destination coordinates while travelling, a cancel-and-return button, and the settings above. It uses CET's built-in UI API and does not require Native Settings or another UI framework.
 
-The panel is visible when the CET Overlay is open. Close the overlay to hide it.
+The panel is rendered only while the CET Overlay is visible. The mod tracks CET’s `onOverlayOpen` and `onOverlayClose` events, so the panel disappears with the overlay instead of remaining on screen during gameplay.
 
 ## Safety behaviour
 
