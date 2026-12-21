@@ -6,6 +6,8 @@
 
 local MOD_NAME = "NightCityQuickTravel"
 local SETTINGS_FILE = "settings.cfg"
+local WAYPOINTS_FILE = "waypoints.json"
+local MAX_WAYPOINTS = 100
 
 local CONFIG = {
     holdHeight = 3.0,
@@ -47,7 +49,14 @@ local COLLISION_GROUPS = { "Static", "Terrain" }
 local job = nil
 local pendingConfirmation = false
 local confirmationTime = 0
+local pendingTargetWaypoint = nil
 local overlayOpen = false
+
+local waypoints = {}
+local waypointCounter = 1
+local newWaypointName = ""
+local renameWaypointId = nil
+local renameWaypointName = ""
 
 local function log(message)
     print("[" .. MOD_NAME .. "] " .. tostring(message))
@@ -121,6 +130,239 @@ local function saveSettings()
     return true
 end
 
+local function isFiniteNumber(value)
+    return type(value) == "number"
+        and value == value
+        and value ~= math.huge
+        and value ~= -math.huge
+end
+
+local function trimText(value)
+    local text = tostring(value or "")
+    text = text:gsub("^%s+", ""):gsub("%s+$", "")
+    return text
+end
+
+local function saveWaypoints()
+    if type(json) ~= "table" or type(json.encode) ~= "function" then
+        log("CET JSON library is unavailable; waypoints were not saved.")
+        return false
+    end
+
+    local payload = {
+        schemaVersion = 1,
+        nextId = waypointCounter,
+        waypoints = {}
+    }
+
+    for _, point in ipairs(waypoints) do
+        table.insert(payload.waypoints, {
+            id = tostring(point.id),
+            name = tostring(point.name),
+            category = tostring(point.category or "Custom"),
+            x = point.x,
+            y = point.y,
+            z = point.z,
+            yaw = point.yaw or 0
+        })
+    end
+
+    local encodeOk, encoded = pcall(json.encode, payload)
+    if not encodeOk or type(encoded) ~= "string" then
+        log("Could not encode waypoints: " .. tostring(encoded))
+        return false
+    end
+
+    local ok, err = pcall(function()
+        local file, openError = io.open(WAYPOINTS_FILE, "w")
+        if not file then
+            error(openError or "could not open waypoint file")
+        end
+
+        local written, writeError = file:write(encoded, "\n")
+        local closed, closeError = file:close()
+
+        if not written then
+            error(writeError or "could not write waypoint file")
+        end
+        if not closed then
+            error(closeError or "could not close waypoint file")
+        end
+    end)
+
+    if not ok then
+        log("Could not save waypoints: " .. tostring(err))
+        return false
+    end
+
+    return true
+end
+
+local function loadWaypoints()
+    waypoints = {}
+    waypointCounter = 1
+    renameWaypointId = nil
+    renameWaypointName = ""
+
+    if type(json) ~= "table" or type(json.decode) ~= "function" then
+        log("CET JSON library is unavailable; saved waypoints cannot be loaded.")
+        return
+    end
+
+    local file = io.open(WAYPOINTS_FILE, "r")
+    if not file then
+        log("No waypoint file found. A new one will be created when you save a point.")
+        return
+    end
+
+    local contents = file:read("*a") or ""
+    file:close()
+
+    if trimText(contents) == "" then
+        log("Waypoint file is empty. Starting with an empty list.")
+        return
+    end
+
+    local decodeOk, data = pcall(json.decode, contents)
+    if not decodeOk or type(data) ~= "table" or type(data.waypoints) ~= "table" then
+        log("Waypoint file is invalid. The original file was left untouched.")
+        return
+    end
+
+    if isFiniteNumber(data.nextId) and data.nextId >= 1 then
+        waypointCounter = math.floor(data.nextId)
+    end
+
+    local seenIds = {}
+    for _, point in ipairs(data.waypoints) do
+        if #waypoints >= MAX_WAYPOINTS then
+            break
+        end
+
+        if type(point) == "table"
+            and isFiniteNumber(point.x)
+            and isFiniteNumber(point.y)
+            and isFiniteNumber(point.z) then
+
+            local id = trimText(point.id)
+            local name = trimText(point.name)
+
+            if id ~= "" and name ~= "" and not seenIds[id] then
+                local category = trimText(point.category)
+                table.insert(waypoints, {
+                    id = id,
+                    name = name:sub(1, 64),
+                    category = category ~= "" and category:sub(1, 24) or "Custom",
+                    x = point.x,
+                    y = point.y,
+                    z = point.z,
+                    yaw = isFiniteNumber(point.yaw) and point.yaw or 0
+                })
+                seenIds[id] = true
+            end
+        end
+    end
+
+    log("Loaded " .. tostring(#waypoints) .. " saved waypoint(s).")
+end
+
+local function findWaypointById(id)
+    for index, point in ipairs(waypoints) do
+        if point.id == id then
+            return point, index
+        end
+    end
+
+    return nil, nil
+end
+
+local function createWaypoint(name, position, yaw)
+    local cleanName = trimText(name)
+    if cleanName == "" then
+        notify("Enter a name for the waypoint first.")
+        return false
+    end
+
+    if #waypoints >= MAX_WAYPOINTS then
+        notify("Waypoint limit reached (" .. tostring(MAX_WAYPOINTS) .. ").")
+        return false
+    end
+
+    if not position
+        or not isFiniteNumber(position.x)
+        or not isFiniteNumber(position.y)
+        or not isFiniteNumber(position.z) then
+        notify("Could not read a valid world position.")
+        return false
+    end
+
+    local point = {
+        id = "wp-" .. tostring(waypointCounter),
+        name = cleanName:sub(1, 64),
+        category = "Custom",
+        x = position.x,
+        y = position.y,
+        z = position.z,
+        yaw = isFiniteNumber(yaw) and yaw or 0
+    }
+
+    waypointCounter = waypointCounter + 1
+    table.insert(waypoints, point)
+
+    if not saveWaypoints() then
+        notify("Waypoint added for this session, but saving failed. Check the CET log.")
+        return false
+    end
+
+    notify("Saved waypoint: " .. point.name)
+    return true
+end
+
+local function renameWaypoint(id, newName)
+    local point = findWaypointById(id)
+    if not point then
+        notify("The selected waypoint no longer exists.")
+        return false
+    end
+
+    local cleanName = trimText(newName)
+    if cleanName == "" then
+        notify("Waypoint name cannot be empty.")
+        return false
+    end
+
+    point.name = cleanName:sub(1, 64)
+    if not saveWaypoints() then
+        notify("Name changed for this session, but saving failed. Check the CET log.")
+        return false
+    end
+
+    notify("Waypoint renamed to: " .. point.name)
+    return true
+end
+
+local function deleteWaypoint(id)
+    local _, index = findWaypointById(id)
+    if not index then
+        notify("The selected waypoint no longer exists.")
+        return false
+    end
+
+    table.remove(waypoints, index)
+    if renameWaypointId == id then
+        renameWaypointId = nil
+        renameWaypointName = ""
+    end
+
+    if not saveWaypoints() then
+        notify("Waypoint deleted for this session, but saving failed. Check the CET log.")
+        return false
+    end
+
+    notify("Waypoint deleted.")
+    return true
+end
+
 local function setSetting(key, value)
     if DEFAULT_SETTINGS[key] == nil then
         return
@@ -130,6 +372,7 @@ local function setSetting(key, value)
     if key == "requireConfirmation" and not settings[key] then
         pendingConfirmation = false
         confirmationTime = 0
+        pendingTargetWaypoint = nil
     end
 
     saveSettings()
@@ -159,6 +402,48 @@ local function getWaypoint()
     end
 
     return nil, "Set and track a waypoint on the map first."
+end
+
+local function saveCurrentPosition(name)
+    local player = Game.GetPlayer()
+    if not player then
+        notify("V is not available right now.")
+        return
+    end
+
+    local position = player:GetWorldPosition()
+    local yaw = 0
+    local yawOk, playerYaw = pcall(function()
+        return player:GetWorldYaw()
+    end)
+    if yawOk and isFiniteNumber(playerYaw) then
+        yaw = playerYaw
+    end
+
+    createWaypoint(name, position, yaw)
+end
+
+local function saveTrackedPosition(name)
+    local pin, reason = getWaypoint()
+    if not pin then
+        notify(reason or "Set and track a map marker first.")
+        return
+    end
+
+    local position = pin:GetWorldPosition()
+    local player = Game.GetPlayer()
+    local yaw = 0
+
+    if player then
+        local yawOk, playerYaw = pcall(function()
+            return player:GetWorldYaw()
+        end)
+        if yawOk and isFiniteNumber(playerYaw) then
+            yaw = playerYaw
+        end
+    end
+
+    createWaypoint(name, position, yaw)
 end
 
 -- Read the same player-state blackboard used by the game and by the CET GameUI
@@ -234,7 +519,7 @@ local function checkSafety(player)
     return true
 end
 
-local function resolveTeleport()
+local function resolveTeleport(targetWaypoint)
     local player = Game.GetPlayer()
     if not player then
         return nil, "V is not available right now."
@@ -254,21 +539,45 @@ local function resolveTeleport()
         return nil, "Exit the vehicle or enable 'Transport vehicle with V' in the mod settings."
     end
 
+    local position = nil
+    local destinationName = "Map waypoint"
+    local destinationYaw = nil
+
+    if targetWaypoint then
+        if not isFiniteNumber(targetWaypoint.x)
+            or not isFiniteNumber(targetWaypoint.y)
+            or not isFiniteNumber(targetWaypoint.z) then
+            return nil, "The saved waypoint has invalid coordinates."
+        end
+
+        position = {
+            x = targetWaypoint.x,
+            y = targetWaypoint.y,
+            z = targetWaypoint.z
+        }
+        destinationName = targetWaypoint.name or "Saved waypoint"
+        destinationYaw = targetWaypoint.yaw
+    else
+        local pin, pinReason = getWaypoint()
+        if not pin then
+            return nil, pinReason
+        end
+
+        local positionOk, markerPosition = pcall(function()
+            return pin:GetWorldPosition()
+        end)
+        if not positionOk or not markerPosition then
+            return nil, "The tracked map marker has no world position."
+        end
+
+        position = markerPosition
+    end
+
     local object = vehicle or player
-    local pin, pinReason = getWaypoint()
-    if not pin then
-        return nil, pinReason
-    end
-
-    local position = pin:GetWorldPosition()
-    if not position then
-        return nil, "The tracked map marker has no world position."
-    end
-
     local origin = object:GetWorldPosition()
-    local yaw = player:GetWorldYaw()
+    local yaw = isFiniteNumber(destinationYaw) and destinationYaw or player:GetWorldYaw()
 
-    if vehicle then
+    if vehicle and not targetWaypoint then
         local yawOk, vehicleYaw = pcall(function()
             return vehicle:GetWorldYaw()
         end)
@@ -287,7 +596,8 @@ local function resolveTeleport()
         originX = origin.x,
         originY = origin.y,
         originZ = origin.z,
-        yaw = yaw
+        yaw = yaw,
+        destinationName = destinationName
     }
 end
 
@@ -451,7 +761,8 @@ local function beginTeleport(context)
         elapsed = 0,
         retryAfter = CONFIG.loadDelay,
         stableFor = 0,
-        lastFloorZ = nil
+        lastFloorZ = nil,
+        destinationName = context.destinationName or "Map waypoint"
     }
 
     if not teleportTo(job.object, job.x, job.y, job.holdZ, job.yaw) then
@@ -461,14 +772,18 @@ local function beginTeleport(context)
     end
 
     if context.isVehicle then
-        notify("Travelling to waypoint with your vehicle...")
+        notify("Travelling to " .. tostring(context.destinationName or "your waypoint") .. " with your vehicle...")
     else
-        notify("Travelling to your map waypoint...")
+        notify("Travelling to " .. tostring(context.destinationName or "your waypoint") .. "...")
     end
 end
 
-local function startTeleport()
-    local ok, context, reason = pcall(resolveTeleport)
+local function startTeleport(targetWaypoint)
+    pendingConfirmation = false
+    confirmationTime = 0
+    pendingTargetWaypoint = nil
+
+    local ok, context, reason = pcall(resolveTeleport, targetWaypoint)
     if not ok then
         notify("Could not prepare teleport: " .. tostring(context))
         return
@@ -482,7 +797,7 @@ local function startTeleport()
     beginTeleport(context)
 end
 
-local function requestTeleport(source)
+local function requestTeleport(source, targetWaypoint)
     if job then
         notify("A teleport is already in progress.")
         return
@@ -490,11 +805,11 @@ local function requestTeleport(source)
 
     -- Pressing the hotkey a second time confirms the pending request.
     if pendingConfirmation and source == "hotkey" then
-        startTeleport()
+        startTeleport(pendingTargetWaypoint)
         return
     end
 
-    local ok, context, reason = pcall(resolveTeleport)
+    local ok, context, reason = pcall(resolveTeleport, targetWaypoint)
     if not ok then
         notify("Could not prepare teleport: " .. tostring(context))
         return
@@ -508,6 +823,20 @@ local function requestTeleport(source)
     if settings.requireConfirmation then
         pendingConfirmation = true
         confirmationTime = CONFIG.confirmationTimeout
+
+        if targetWaypoint then
+            pendingTargetWaypoint = {
+                id = targetWaypoint.id,
+                name = targetWaypoint.name,
+                x = targetWaypoint.x,
+                y = targetWaypoint.y,
+                z = targetWaypoint.z,
+                yaw = targetWaypoint.yaw
+            }
+        else
+            pendingTargetWaypoint = nil
+        end
+
         notify("Teleport ready. Confirm it in the CET panel or press the hotkey again.")
         return
     end
@@ -520,6 +849,83 @@ local function drawSetting(label, key)
     if changed then
         setSetting(key, value)
     end
+end
+
+local function drawWaypointManager()
+    ImGui.Separator()
+    ImGui.Text("SAVED WAYPOINTS")
+    newWaypointName = ImGui.InputTextWithHint(
+        "##newWaypointName",
+        "Name for the new waypoint",
+        newWaypointName,
+        64
+    )
+
+    if ImGui.Button("SAVE CURRENT POSITION", 260, 30) then
+        saveCurrentPosition(newWaypointName)
+    end
+
+    if ImGui.Button("SAVE TRACKED MAP MARKER", 260, 30) then
+        saveTrackedPosition(newWaypointName)
+    end
+
+    ImGui.Text("Saved points are stored locally and shared between your save games.")
+    ImGui.Text("Maximum saved points: " .. tostring(MAX_WAYPOINTS))
+
+    if ImGui.BeginChild("SavedWaypointList", 0, 250, ImGuiChildFlags.Border) then
+        if #waypoints == 0 then
+            ImGui.Text("No saved waypoints yet.")
+        else
+            for _, point in ipairs(waypoints) do
+                local pointId = tostring(point.id)
+                ImGui.Text(point.name .. "  [" .. tostring(point.category or "Custom") .. "]")
+                ImGui.Text(string.format("X: %.1f  Y: %.1f  Z: %.1f", point.x, point.y, point.z))
+
+                if ImGui.Button("TELEPORT##" .. pointId, 92, 26) then
+                    requestTeleport("panel", point)
+                end
+                ImGui.SameLine()
+
+                if ImGui.Button("RENAME##" .. pointId, 78, 26) then
+                    if renameWaypointId == point.id then
+                        renameWaypointId = nil
+                        renameWaypointName = ""
+                    else
+                        renameWaypointId = point.id
+                        renameWaypointName = point.name
+                    end
+                end
+                ImGui.SameLine()
+
+                local deleted = false
+                if ImGui.Button("DELETE##" .. pointId, 72, 26) then
+                    deleteWaypoint(point.id)
+                    deleted = true
+                end
+
+                if renameWaypointId == point.id then
+                    renameWaypointName = ImGui.InputTextWithHint(
+                        "##renameWaypoint" .. pointId,
+                        "Waypoint name",
+                        renameWaypointName,
+                        64
+                    )
+                    if ImGui.Button("SAVE NAME##" .. pointId, 120, 26) then
+                        if renameWaypoint(point.id, renameWaypointName) then
+                            renameWaypointId = nil
+                            renameWaypointName = ""
+                        end
+                    end
+                end
+
+                ImGui.Separator()
+                if deleted then
+                    break
+                end
+            end
+        end
+    end
+    ImGui.EndChild()
 end
 
 registerHotkey(
@@ -543,7 +949,9 @@ registerForEvent("onInit", function()
     job = nil
     pendingConfirmation = false
     confirmationTime = 0
+    pendingTargetWaypoint = nil
     loadSettings()
+    loadWaypoints()
     log("Loaded. Configure travel options in the CET panel.")
 end)
 
@@ -555,6 +963,7 @@ registerForEvent("onUpdate", function(deltaTime)
         if confirmationTime <= 0 then
             pendingConfirmation = false
             confirmationTime = 0
+            pendingTargetWaypoint = nil
             log("Pending teleport confirmation expired.")
         end
     end
@@ -648,6 +1057,7 @@ registerForEvent("onDraw", function()
 
         if job then
             ImGui.Text("Status: TRAVEL IN PROGRESS")
+            ImGui.Text("Waypoint: " .. tostring(job.destinationName or "Map waypoint"))
             ImGui.Text(string.format(
                 "Destination: %.1f, %.1f, %.1f",
                 job.x, job.y, job.targetZ
@@ -671,14 +1081,18 @@ registerForEvent("onDraw", function()
             ImGui.Text("Status: CONFIRMATION REQUIRED")
             ImGui.Text(string.format("Request expires in %.1f seconds.", confirmationTime))
             ImGui.Text("Press the hotkey again or confirm below.")
+            if pendingTargetWaypoint then
+                ImGui.Text("Destination: " .. tostring(pendingTargetWaypoint.name))
+            end
 
             if ImGui.Button("CONFIRM TELEPORT", 260, 36) then
-                startTeleport()
+                startTeleport(pendingTargetWaypoint)
             end
 
             if ImGui.Button("CANCEL REQUEST", 260, 28) then
                 pendingConfirmation = false
                 confirmationTime = 0
+                pendingTargetWaypoint = nil
                 notify("Teleport request cancelled.")
             end
         else
@@ -701,6 +1115,9 @@ registerForEvent("onDraw", function()
         drawSetting("Require confirmation before teleport", "requireConfirmation")
         drawSetting("Block during cutscenes / restricted scenes", "blockDuringScenes")
         drawSetting("Block during V animations / workspots", "blockDuringAnimations")
+
+        ImGui.Separator()
+        drawWaypointManager()
 
         ImGui.Separator()
         ImGui.Text("Settings are saved automatically.")
