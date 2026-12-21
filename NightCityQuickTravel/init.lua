@@ -1,21 +1,21 @@
 -- Night City Quick Travel
 -- Cyberpunk 2077 / Cyber Engine Tweaks
 --
--- Set a map waypoint, close the map, then use the CET hotkey.
+-- Set and track a waypoint on the world map, close the map, then use the CET hotkey.
 -- This first prototype is deliberately on-foot only.
 
 local MOD_NAME = "NightCityQuickTravel"
 
 local CONFIG = {
     holdHeight = 3.0,       -- Keep V above the target while the area streams in.
-    loadDelay = 0.75,       -- Give the destination a moment to load before checking the floor.
-    retryInterval = 0.25,   -- Seconds between collision checks.
-    settleTime = 0.4,       -- The detected floor must remain stable for this long.
-    timeout = 8.0,          -- Give up and return to the starting position after this.
-    rayAbove = 8.0,         -- Search this far above the waypoint.
-    rayBelow = 24.0,        -- Search this far below the waypoint.
+    loadDelay = 0.75,       -- Wait before the first collision scan.
+    retryInterval = 0.5,    -- Seconds between scans.
+    settleTime = 0.5,       -- The chosen surface must remain stable for this long.
+    timeout = 8.0,          -- Return to the starting position after this.
+    surfaceSearch = 80.0,   -- Search above and below the map pin's approximate height.
+    surfaceStep = 0.35,     -- Step below each detected floor to find lower floors.
+    maxSurfaces = 40,
     landingOffset = 0.12,
-    maxHeightDifference = 12.0,
     headroom = 1.8
 }
 
@@ -45,7 +45,7 @@ local function getWaypoint()
 
     -- Prefer the exact marker the player currently tracks.
     local trackedId = system:GetManuallyTrackedMappinID()
-    if trackedId then
+    if trackedId and trackedId.value ~= 0 then
         local trackedPin = system:GetMappin(trackedId)
         if trackedPin then
             return trackedPin
@@ -80,9 +80,10 @@ local function teleportTo(player, x, y, z, yaw)
 end
 
 local function castVerticalRay(x, y, fromZ, toZ, group)
+    local spatialQueries = Game.GetSpatialQueriesSystem()
     local from = Vector4.new(x, y, fromZ, 1.0)
     local to = Vector4.new(x, y, toZ, 1.0)
-    local hit, trace = Game.GetSpatialQueriesSystem():SyncRaycastByCollisionGroup(
+    local hit, trace = spatialQueries:SyncRaycastByCollisionGroup(
         from, to, group, false, false
     )
 
@@ -93,16 +94,30 @@ local function castVerticalRay(x, y, fromZ, toZ, group)
     return nil
 end
 
+-- Returns the uppermost collision encountered while looking down.
+local function castDown(x, y, fromZ, toZ)
+    local bestZ = nil
+
+    for _, group in ipairs(COLLISION_GROUPS) do
+        local hitZ = castVerticalRay(x, y, fromZ, toZ, group)
+        if hitZ and (not bestZ or hitZ > bestZ) then
+            bestZ = hitZ
+        end
+    end
+
+    return bestZ
+end
+
 local function hasHeadroom(x, y, floorZ)
     for _, group in ipairs(COLLISION_GROUPS) do
-        local blocked = castVerticalRay(
+        local obstruction = castVerticalRay(
             x, y,
             floorZ + 0.15,
             floorZ + CONFIG.headroom,
             group
         )
 
-        if blocked then
+        if obstruction then
             return false
         end
     end
@@ -110,26 +125,36 @@ local function hasHeadroom(x, y, floorZ)
     return true
 end
 
+-- A map pin can sit at map height rather than at the actual floor. Scan the
+-- surfaces around it and choose the walkable one closest to the pin's height.
 local function findLandingFloor(x, y, targetZ)
+    local surfaces = {}
+    local fromZ = targetZ + CONFIG.surfaceSearch
+    local bottomZ = targetZ - CONFIG.surfaceSearch
+
+    while #surfaces < CONFIG.maxSurfaces and fromZ > bottomZ do
+        local surfaceZ = castDown(x, y, fromZ, bottomZ)
+        if not surfaceZ then
+            break
+        end
+
+        table.insert(surfaces, surfaceZ)
+        fromZ = surfaceZ - CONFIG.surfaceStep
+    end
+
     local bestZ = nil
     local bestDifference = math.huge
 
-    for _, group in ipairs(COLLISION_GROUPS) do
-        local floorZ = castVerticalRay(
-            x, y,
-            targetZ + CONFIG.rayAbove,
-            targetZ - CONFIG.rayBelow,
-            group
-        )
+    for index, surfaceZ in ipairs(surfaces) do
+        local hasRoomAbove = index == 1
+            or (surfaces[index - 1] - surfaceZ) >= CONFIG.headroom
 
-        if floorZ then
-            local difference = math.abs(floorZ - targetZ)
-            if difference <= CONFIG.maxHeightDifference
-                and difference < bestDifference
-                and hasHeadroom(x, y, floorZ) then
-                bestZ = floorZ
-                bestDifference = difference
-            end
+        local difference = math.abs(surfaceZ - targetZ)
+        if hasRoomAbove
+            and difference < bestDifference
+            and hasHeadroom(x, y, surfaceZ) then
+            bestZ = surfaceZ
+            bestDifference = difference
         end
     end
 
@@ -158,8 +183,7 @@ local function startTeleport()
         return
     end
 
-    local mountedVehicle = player:GetMountedVehicle()
-    if mountedVehicle then
+    if player:GetMountedVehicle() then
         notify("Exit the vehicle before using waypoint travel.")
         return
     end
@@ -234,7 +258,6 @@ registerForEvent("onUpdate", function(deltaTime)
     job.elapsed = job.elapsed + dt
     job.retryAfter = job.retryAfter - dt
 
-    -- Keep V at the destination while the streamed world settles.
     if job.elapsed < CONFIG.timeout and job.retryAfter <= 0 then
         job.retryAfter = CONFIG.retryInterval
 
