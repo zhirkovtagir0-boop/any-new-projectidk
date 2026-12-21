@@ -411,7 +411,14 @@ local function saveCurrentPosition(name)
         return
     end
 
-    local position = player:GetWorldPosition()
+    local positionOk, position = pcall(function()
+        return player:GetWorldPosition()
+    end)
+    if not positionOk or not position then
+        notify("Could not read V's current position.")
+        return
+    end
+
     local yaw = 0
     local yawOk, playerYaw = pcall(function()
         return player:GetWorldYaw()
@@ -430,7 +437,14 @@ local function saveTrackedPosition(name)
         return
     end
 
-    local position = pin:GetWorldPosition()
+    local positionOk, position = pcall(function()
+        return pin:GetWorldPosition()
+    end)
+    if not positionOk or not position then
+        notify("Could not read the tracked map marker position.")
+        return
+    end
+
     local player = Game.GetPlayer()
     local yaw = 0
 
