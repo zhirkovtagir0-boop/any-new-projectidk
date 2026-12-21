@@ -18,9 +18,9 @@ Set a waypoint on the world map, close the map, then press your own hotkey to mo
 4. Find **NightCityQuickTravel — Teleport to map waypoint** and assign a key.
 5. Set a waypoint on the map, close the map, and press the key.
 
-CET does not permit mods to ship a default key binding, so the key must be assigned once in the Bindings screen.
+CET does not permit mods to ship a default key binding, so the hotkey must be assigned once in the Bindings screen. The panel button works without assigning a hotkey.
 
-## Safety behaviour
+## CET panel\n\nThe mod draws a native ImGui window inside the CET overlay. It has a direct teleport button, live status, destination coordinates while travelling, and a cancel-and-return button. It uses CET's built-in UI API and does not require Native Settings or another UI framework.\n\n## Safety behaviour
 
 - The first version is intended for use on foot; it refuses to start while V is mounted in a vehicle.
 - After teleporting, it waits for the destination to stream in and checks for a walkable surface.
