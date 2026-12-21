@@ -872,7 +872,7 @@ local function drawWaypointManager()
     ImGui.Text("Saved points are stored locally and shared between your save games.")
     ImGui.Text("Maximum saved points: " .. tostring(MAX_WAYPOINTS))
 
-    if ImGui.BeginChild("SavedWaypointList", 0, 250, ImGuiChildFlags.Border) then
+    if ImGui.BeginChild("SavedWaypointList", 0, 250) then
         if #waypoints == 0 then
             ImGui.Text("No saved waypoints yet.")
         else
@@ -1052,7 +1052,7 @@ registerForEvent("onDraw", function()
     end
 
     if ImGui.Begin("Night City Quick Travel", ImGuiWindowFlags.AlwaysAutoResize) then
-        ImGui.Text("NIGHT CITY QUICK TRAVEL  /  v0.2.1")
+        ImGui.Text("NIGHT CITY QUICK TRAVEL  /  v0.3.0")
         ImGui.Separator()
 
         if job then
