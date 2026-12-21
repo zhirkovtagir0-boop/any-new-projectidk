@@ -349,6 +349,12 @@ local function deleteWaypoint(id)
     end
 
     table.remove(waypoints, index)
+    if pendingTargetWaypoint and pendingTargetWaypoint.id == id then
+        pendingConfirmation = false
+        confirmationTime = 0
+        pendingTargetWaypoint = nil
+    end
+
     if renameWaypointId == id then
         renameWaypointId = nil
         renameWaypointName = ""
