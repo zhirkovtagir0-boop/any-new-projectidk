@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — Configurable travel and safety
+
+- Added persistent CET panel settings.
+- Added optional transport of V's currently mounted vehicle.
+- Added confirmation flow with an 8-second expiry; a second hotkey press or panel confirmation starts the trip.
+- Added cutscene / restricted-scene lock using the PlayerStateMachine SceneTier.
+- Added animation lock for lore animation scenes, workspots and takedowns.
+- Added a safety re-check during travel; a newly restricted state aborts the trip and returns the moved object.
+- Added vehicle landing clearance checks around the landing footprint.
+
 ## 0.1.1 — Native CET overlay panel
 
 - Added a native ImGui window inside the CET overlay.
